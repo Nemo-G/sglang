@@ -1,0 +1,75 @@
+# All-in-one docker compose file for GLM-5 FP8 with PD (prefill/decode) disaggregation.
+#
+# Assumptions:
+# - The 5 scripts exist on every node under: /mnt/glm5-sglang-2p2d/
+#     prefill-1.sh, prefill-2.sh, decode-1.sh, decode-2.sh, router.sh
+# - Each node will start ONLY the service assigned to it (plus router optionally).
+# - Host networking is used. Ports must be open between nodes.
+
+x-sglang-common: &sglang-common
+  image: docker.1ms.run/lmsysorg/sglang:glm5-hopper
+  restart: unless-stopped
+  network_mode: host
+  ipc: host
+  privileged: true
+  shm_size: 100g
+  security_opt:
+    - seccomp:unconfined
+  stdin_open: true
+  tty: true
+  cap_add:
+    - ALL
+  ulimits:
+    memlock: -1
+    stack: 67108864
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+  volumes:
+    - /mnt/:/mnt
+  environment:
+    - CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    - NCCL_SOCKET_IFNAME=eth0
+    - GLOO_SOCKET_IFNAME=eth0
+    - NCCL_DEBUG=INFO
+    - IB_DEVICES=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4
+    # If RoCE NCCL hangs during init, try setting a correct GID index for your fabric:
+    # - NCCL_IB_GID_INDEX=3
+
+services:
+  prefill-1:
+    <<: *sglang-common
+    container_name: glm5-prefill-1
+    entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/prefill-1.sh"]
+
+  prefill-2:
+    <<: *sglang-common
+    container_name: glm5-prefill-2
+    entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/prefill-2.sh"]
+
+  decode-1:
+    <<: *sglang-common
+    container_name: glm5-decode-1
+    entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/decode-1.sh"]
+
+  decode-2:
+    <<: *sglang-common
+    container_name: glm5-decode-2
+    entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/decode-2.sh"]
+
+  router:
+    <<: *sglang-common
+    container_name: glm5-pd-router
+    # Router doesn't require GPUs, but keeping settings consistent is OK.
+    # If you want to hide GPUs from router, set: CUDA_VISIBLE_DEVICES=
+    entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/router.sh"]
+    environment:
+      - PREFILL_HTTP=http://10.0.0.141:30000
+      - DECODE_HTTP=http://10.0.0.145:30001
+      - BOOTSTRAP_PORT=8998
+      - ROUTER_HOST=0.0.0.0
+      - ROUTER_PORT=8000
