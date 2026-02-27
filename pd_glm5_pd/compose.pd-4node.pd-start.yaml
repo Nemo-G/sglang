@@ -14,6 +14,7 @@ x-sglang-env-common: &sglang-env-common
   NCCL_SOCKET_IFNAME: eth0
   GLOO_SOCKET_IFNAME: eth0
   IB_DEVICES: mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4
+  MOONCAKE_IB_DEVICES: mlx5_1,mlx5_2,mlx5_3,mlx5_4
   # If RoCE NCCL hangs during init, try setting a correct GID index for your fabric:
   # NCCL_IB_GID_INDEX: 3
 
@@ -103,11 +104,27 @@ services:
     <<: *sglang-common
     container_name: glm5-pd-p1
     entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/pd-start.sh", "--role", "p1"]
+    environment:
+      <<: *sglang-env-common
+      # EAGLE enabled (restore speculative path)
+      SPEC_ALGO: EAGLE
+      SPEC_NUM_STEPS: 3
+      SPEC_EAGLE_TOPK: 1
+      SPEC_NUM_DRAFT_TOKENS: 4
+      # Make prefill concurrency explicit (avoid auto-reset surprises)
+      PREFILL_MAX_RUNNING_REQUESTS: 64
 
   p2:
     <<: *sglang-common
     container_name: glm5-pd-p2
     entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/pd-start.sh", "--role", "p2"]
+    environment:
+      <<: *sglang-env-common
+      SPEC_ALGO: EAGLE
+      SPEC_NUM_STEPS: 3
+      SPEC_EAGLE_TOPK: 1
+      SPEC_NUM_DRAFT_TOKENS: 4
+      PREFILL_MAX_RUNNING_REQUESTS: 64
 
   d1:
     <<: *sglang-common
@@ -115,12 +132,14 @@ services:
     entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/pd-start.sh", "--role", "d1"]
     environment:
       <<: *sglang-env-common
-      # TTFT/throughput A/B: disable speculative path on decode
-      SPEC_ALGO: none
+      # EAGLE enabled (restore speculative path)
+      SPEC_ALGO: EAGLE
+      SPEC_NUM_STEPS: 3
+      SPEC_EAGLE_TOPK: 1
+      SPEC_NUM_DRAFT_TOKENS: 4
       MEM_FRACTION_STATIC: 0.85
-      MAX_RUNNING_REQUESTS: 128
-      # Keep graph capture memory predictable when increasing max_running_requests
-      DECODE_CUDA_GRAPH_MAX_BS: 128
+      MAX_RUNNING_REQUESTS: 64
+      DECODE_CUDA_GRAPH_MAX_BS: 64
 
   d2:
     <<: *sglang-common
@@ -128,12 +147,14 @@ services:
     entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/pd-start.sh", "--role", "d2"]
     environment:
       <<: *sglang-env-common
-      # TTFT/throughput A/B: disable speculative path on decode
-      SPEC_ALGO: none
+      # EAGLE enabled (restore speculative path)
+      SPEC_ALGO: EAGLE
+      SPEC_NUM_STEPS: 3
+      SPEC_EAGLE_TOPK: 1
+      SPEC_NUM_DRAFT_TOKENS: 4
       MEM_FRACTION_STATIC: 0.85
-      MAX_RUNNING_REQUESTS: 128
-      # Keep graph capture memory predictable when increasing max_running_requests
-      DECODE_CUDA_GRAPH_MAX_BS: 128
+      MAX_RUNNING_REQUESTS: 64
+      DECODE_CUDA_GRAPH_MAX_BS: 64
 
   router:
     <<: *sglang-common
@@ -165,3 +186,9 @@ services:
       ROUTER_DISABLE_CIRCUIT_BREAKER: ${ROUTER_DISABLE_CIRCUIT_BREAKER:-1}
       # Queue timeout: how long a request can wait in queue before 429
       ROUTER_QUEUE_TIMEOUT_SECS: ${ROUTER_QUEUE_TIMEOUT_SECS:-120}
+
+      # Health check tuning
+      # If decode is falsely marked unhealthy, relax these settings (or set ROUTER_DISABLE_HEALTH_CHECK=1 for debugging).
+      ROUTER_HEALTH_CHECK_TIMEOUT_SECS: ${ROUTER_HEALTH_CHECK_TIMEOUT_SECS:-10}
+      ROUTER_HEALTH_FAILURE_THRESHOLD: ${ROUTER_HEALTH_FAILURE_THRESHOLD:-10}
+      ROUTER_HEALTH_SUCCESS_THRESHOLD: ${ROUTER_HEALTH_SUCCESS_THRESHOLD:-1}

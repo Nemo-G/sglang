@@ -454,18 +454,591 @@ if available_workers.is_empty() {
 
 ### 推送 + 重启（全量重启）
 
+
 ```bash
+
 # 1) Push (use scp loop as fallback if parallel-scp has issues)
+
 HOSTS="118.196.12.139 118.196.13.9 14.103.251.161 118.196.64.223 118.196.12.86"
+
 for h in $HOSTS; do
+
   scp -i ~/.ssh/ssh_private_key -o StrictHostKeyChecking=no \
+
     pd_glm5_pd/pd-start.sh root@$h:/mnt/glm5-sglang-2p2d/pd-start.sh &
+
   scp -i ~/.ssh/ssh_private_key -o StrictHostKeyChecking=no \
+
     pd_glm5_pd/compose.pd-4node.pd-start.yaml root@$h:/mnt/glm5-sglang-2p2d/compose.pd-4node.pd-start.yaml &
+
 done
+
 wait
 
+
 # 2) Restart decode (d1: 118.196.13.9, d2: 118.196.12.139)
+
 # 3) Restart prefill (p1: 118.196.12.86, p2: 118.196.64.223)
+
 # 4) Restart router (118.196.12.139)
+
 ```
+
+
+---
+
+
+## 最新问题总结（TTFT 高 & 2P2D 吞吐未接近 2x）(2026-02-27)
+
+
+### 现象（可复现）
+
+
+同一个短请求（`prompt="hi"`, `max_tokens=16`, `stream=true`）：
+
+
+- **经 Router (PD path)**：`ttfb ~11–12s`
+
+- **直连 Prefill**：`ttfb ~15ms`
+
+- **直连 Decode**：`ttfb ~16ms`
+
+
+结论：prefill/decode 单机 compute 并不慢，**~12s 的延迟几乎全部发生在“经 Router 的 PD 路径”（router 本身 / 或 PD handoff 等待）**。
+
+
+同时：2-node vs 2p2d benchmark 表现为 **TPOT/ITL 大幅变好，但 TTFT 更差、并发下降、总体吞吐没有接近 2x**。
+
+
+### 已做的关键尝试 / 修复（对齐“配置是否真的生效”）
+
+
+1) **Decode CUDA graph capture OOM**
+
+- 通过降低 decode `MEM_FRACTION_STATIC=0.85` + `MAX_RUNNING_REQUESTS=64` 解决。
+
+- 解释：KV pool + spec/EAGLE graph capture 额外 buffer 导致 OOM。
+
+
+2) **Spec V2 overlap scheduling 实际未生效**
+
+- 根因：compose service env 覆盖导致 `SGLANG_ENABLE_SPEC_V2` 丢失。
+
+- 修复：用 YAML anchor 合并 common env。
+
+- 验证：decode `/get_server_info` 显示 `disable_overlap_schedule=False`。
+
+
+3) **Router /workers 缺 decode**
+
+- 根因：router 容器没有真正重启，worker registry 状态旧。
+
+- 修复：`docker compose ... up -d --force-recreate router`。
+
+- 验证：`/workers` 看到 prefill + decode 都 healthy。
+
+
+4) **EAGLE & 并发参数 A/B（并确认实际生效）**
+
+- 做过 decode-only：`SPEC_ALGO=none`、`MAX_RUNNING_REQUESTS=128`（并设置 `DECODE_CUDA_GRAPH_MAX_BS=128`），通过 `/get_server_info` 确认生效。
+
+- 做过 prefill+decode 对齐：prefill 也设 `SPEC_ALGO=none` + `PREFILL_MAX_RUNNING_REQUESTS=128`，确认生效。
+
+- 最后恢复：prefill+decode 都开 EAGLE，并保守并发 64；均通过 `/get_server_info` 确认。
+
+
+5) **Router 熔断/健康检查导致“短请求也被拒绝/排队异常”**
+
+- 观察到单 worker 情况下熔断器会把系统“熔断到全挂”。
+
+- 已支持/写入参数：禁用熔断、放宽队列超时、放宽健康检查阈值/timeout。
+
+
+### 当前最可能的根因假设（需实验定位）
+
+
+> 关键矛盾：直连 prefill/decode 都快，但经 router 的 PD path 首 token 很慢。
+
+
+假设 H1（Router 侧）：
+
+- router 选择 worker / bootstrap room 创建 / retry / health check 等逻辑导致长等待（例如隐式重试、worker 视图不一致、room 创建阻塞）。
+
+
+假设 H2（PD handoff 侧）：
+
+- decode 在拿到 bootstrap 信息后，**等待 prefill 发送 KV / 状态同步**，或者 mooncake transfer 发生阻塞/超时/重传；router 自身并未卡住，但“首 token 不能出”。
+
+
+假设 H3（Spec/EAGLE 侧）：
+
+- EAGLE 在 PD 模式下会额外传 draft KV（prefill→decode），对 TTFT 施加额外传输；但“12s”更像等待/超时，不像纯带宽问题。
+
+
+### 下一步计划（必须能把 12s 拆开）
+
+
+1) **绕过 Router，直接复现 PD 路径（router-mimic）**
+
+- 目标：判断 12s 是 router 造成，还是 decode 等 KV/状态造成。
+
+- 方法：构造带 `bootstrap_*` 字段的请求，**并行**发给 prefill + decode（模拟 router 的双发/握手），测：
+
+  - decode 端从 HTTP 建连到 SSE 第一条 `data:` 的时间（first-byte）
+
+  - prefill 端处理耗时
+
+- 结果判读：
+
+  - 若 router-mimic 下 decode 仍然 ~12s 才出首 token → 更偏 PD handoff / transfer / polling。
+
+  - 若 router-mimic 明显变快 → router 侧排队/worker 选择/重试/健康检查/room 管理。
+
+
+2) **打通请求级关联（router request_id ↔ worker 日志）**
+
+- 目标：把 12s 定位到 router 内部阶段（队列、dispatch、等待、重试）或 decode 内部阶段（等待 bootstrap / 等待 kv / polling）。
+
+- 手段：抓 router log 中同一 request_id 的 start/finish，必要时开启更细日志级别（若支持）。
+
+
+3) **Router 参数实验（定性“是不是重试/健康检查/队列导致”）**
+
+- 实验建议（每次只改 1-2 个变量，且用 `/get_server_info` + `/workers` 校验生效）：
+
+  - 临时禁用/放宽 health check（timeout/threshold/interval）
+
+  - 临时禁用 retry（若有）
+
+  - 改 routing policy（从 cache_aware 换成更简单策略）
+
+
+4) **PD transfer / decode waiting 相关参数实验**
+
+- 若定位在 decode 等待 KV：
+
+  - 检查 mooncake 线程数/ RDMA/错误率（KVTransferError）
+
+  - 调 decode polling interval（如 `--disaggregation-decode-polling-interval`）
+
+  - 观察 waiting timeout（当前 `SGLANG_DISAGGREGATION_WAITING_TIMEOUT=600`）下是否发生长等待接近超时。
+
+
+5) **吞吐未 2x 的验证路线（避免“看起来快但被饿死”）**
+
+
+- 用同一负载分别测：prefill 利用率、decode 利用率、有效并发（router 侧 queue depth / worker batch size）。
+
+
+- 重点确认是否存在：decode 很快但长期空转（被 prefill/starvation 限制），或 router 端并发未真正打上去（max_running_requests 未生效/队列超时/熔断/健康检查抖动）。
+
+
+
+### Router-mimic 实验（绕过 router 复现 PD handoff）
+
+
+
+目的：把「12s 的 TTFB」拆成两段：
+
+
+- router 自身造成的等待（选择/重试/队列/健康检查/room 创建等）
+
+
+- PD handoff 造成的等待（decode 等待 KV/状态、mooncake 传输、polling interval 等）
+
+
+
+#### 字段约定（与 router 注入一致）
+
+
+
+在 SGLang / sgl-model-gateway 测试里，PD 所需字段名为：
+
+
+- `bootstrap_host`
+
+
+- `bootstrap_port`
+
+
+- `bootstrap_room`
+
+
+
+并且在 `http_server.py` 的 PD warmup 里也会注入 `bootstrap_host` + `bootstrap_room`（`bootstrap_port` 在部分路径可选）。
+
+
+
+#### 脚本
+
+
+
+已新增脚本：`pd_glm5_pd/router-mimic.sh`
+
+本机（`/home/nemo/sglang` 这台）实测：**无法直连 10.0.0.141:30000 / 10.0.0.145:30001（3s connect timeout）**。
+- 本机网段：`10.86.96.0/22`，路由表无 `10.0.0.0/8` 路由。
+- 但可访问公网：`curl http://118.196.12.139:8000/workers` 正常。
+- 因此 router-mimic 需要在 router 节点（118.196.12.139）或同 VPC/内网可达节点执行。
+
+
+
+用法示例（**必须在能访问 10.0.0.x 内网的机器上执行**，通常是 `glm5-pd-router` / `glm5-pd-d2` 所在节点）：
+
+
+
+
+```bash
+
+
+
+PREFILL_URL=http://10.0.0.141:30000 \
+
+
+
+DECODE_URL=http://10.0.0.145:30001 \
+
+
+
+BOOTSTRAP_HOST=10.0.0.141 \
+
+
+
+BOOTSTRAP_PORT=8998 \
+
+
+
+PROMPT=hi MAX_NEW_TOKENS=16 \
+
+
+
+./pd_glm5_pd/router-mimic.sh
+
+
+
+```
+
+
+
+
+如果你当前机器 **无法路由到 10.0.0.0/8**（常见现象：`curl 10.0.0.145:30001` 连接超时），需要：
+
+
+
+
+- 方式 A：SSH 到 router 节点执行（推荐）：
+
+
+
+  - `ssh -i ~/.ssh/ssh_private_key root@118.196.12.139` 然后在远端跑上面的命令。
+
+
+
+- 方式 B：临时用公网 IP 直连（仅用于“连通性验证”，不等价于 PD router-mimic 因为 bootstrap_host 仍建议用内网 IP）：
+
+
+
+
+```bash
+
+
+
+PREFILL_URL=http://118.196.12.86:30000 \
+
+
+
+DECODE_URL=http://118.196.13.9:30001 \
+
+
+
+BOOTSTRAP_HOST=10.0.0.141 \
+
+
+
+BOOTSTRAP_PORT=8998 \
+
+
+
+PROMPT=hi MAX_NEW_TOKENS=16 \
+
+
+
+./pd_glm5_pd/router-mimic.sh
+
+
+
+```
+
+
+
+
+输出关注点：
+
+
+- `prefill_total_ms=...`
+
+
+- `decode_first_data_ms=...`（decode SSE 中第一条以 `data:` 开头的行）
+
+
+
+#### 判读
+
+
+
+
+- 若 `decode_first_data_ms` 仍然接近 11–12s：
+
+
+
+  - 更可能是 PD handoff / mooncake transfer / decode polling 等（H2）。
+
+
+
+- 若 `decode_first_data_ms` 明显小于 1s，但经 router 仍然 11–12s：
+
+
+
+  - 更可能是 router 行为（H1：队列/重试/健康检查/room 创建/worker registry 抖动）。
+
+
+
+- 若脚本直接显示连接超时（`curl: (28) Connection timed out ...`）：
+
+
+
+  - 优先检查“执行节点是否能访问 10.0.0.x”，以及 worker 是否对公网暴露。
+
+
+
+
+### 下一轮 A/B 实验矩阵（建议顺序）
+
+
+
+前提：每次改动后，必须 **强制重建相关容器**，并用 `/get_server_info` + `/workers` 校验参数确实生效。
+
+
+
+1) 先固定并复现（当前基线）：EAGLE=on，prefill/decode `max_running_requests=64`。
+
+
+2) 关 EAGLE（两侧一起关）：`SPEC_ALGO=none`，并保持并发不变 → 观察 TTFT 是否显著下降。
+
+
+3) 调并发：`max_running_requests=64 → 128`（prefill 用 `PREFILL_MAX_RUNNING_REQUESTS`，decode 用 `MAX_RUNNING_REQUESTS`/`--max-running-requests`）
+
+
+   - 同时注意 decode CUDA graph capture OOM 风险（必要时配合 `DECODE_CUDA_GRAPH_MAX_BS`）。
+
+
+
+### “配置是否生效” Checklist（每次实验必做）
+
+
+
+- router：
+
+
+  - `curl http://<router>:8000/workers`（prefill/decode 都必须 healthy）
+
+
+  - 如变更 router 环境/参数：必须 `docker compose ... up -d --force-recreate router`
+
+
+- prefill：
+
+
+  - `curl http://<p1>:30000/get_server_info` 检查：
+
+
+    - `speculative_algorithm`
+
+
+    - `max_running_requests`
+
+
+- decode：
+
+
+  - `curl http://<d1>:30001/get_server_info` 检查：
+
+
+    - `speculative_algorithm`
+
+
+    - `max_running_requests`
+
+
+    - `disable_overlap_schedule`（期望 `False`）
+
+
+    - `cuda_graph_max_bs`（若调整过）
+
+
+## 根因定位：Mooncake RDMA 跨网络传输失败 (2026-02-28)
+
+### 诊断过程
+
+1) 经 Router 发短请求 (`prompt="hi"`, `max_tokens=16`, `stream=true`)：
+   - TTFT = **11.6s**（`time_starttransfer=11.613s`），稳定复现
+   - Router 日志中每个请求 latency 都在 11.5-12.1s
+
+2) 直连 Prefill/Decode 均正常（~15ms），排除 compute 问题
+
+3) **Prefill p1 日志发现大量 Mooncake RDMA 传输错误：**
+
+```
+E0227 18:41:11 worker_pool.cpp:297] Worker: Process failed for slice
+  (opcode: 1, local_nic: mlx5_0, peer_nic: 10.0.0.145:15316@mlx5_1,
+   retry_cnt: 0): transport retry counter exceeded
+E0227 18:41:11 ... local_nic: mlx5_2, peer_nic: 10.0.0.145:15444@mlx5_0 ...
+E0227 18:41:15 ... retry_cnt: 1 ... transport retry counter exceeded
+E0227 18:41:19 ... retry_cnt: 2 ... transport retry counter exceeded
+```
+
+   - Transfer throughput: **1.24 MB/s → 0.00 MB/s**（应为 GB/s 级别）
+   - 3 轮 retry，每轮 ~3.7s，合计 ~11s ≈ 观测到的 TTFT
+
+### 网络拓扑分析
+
+通过 `ibstat` + `ibv_devinfo` + `ip addr` 确认 5 个 NIC 的角色：
+
+| NIC | 设备 | 速率 | MTU | p1 IP | d1 IP | 网络 |
+|-----|------|------|-----|-------|-------|------|
+| mlx5_0 (eth0) | MT4126 | **200G** | **1024** | 10.0.0.141 | 10.0.0.145 | 管理网 |
+| mlx5_1 (eth1) | MT41692 | **400G** | **4096** | 26.113.7.66 | 26.113.7.34 | RDMA |
+| mlx5_2 (eth2) | MT41692 | **400G** | **4096** | 26.113.7.74 | 26.113.7.42 | RDMA |
+| mlx5_3 (eth3) | MT41692 | **400G** | **4096** | 26.113.5.66 | 26.113.5.34 | RDMA |
+| mlx5_4 (eth4) | MT41692 | **400G** | **4096** | 26.113.5.74 | 26.113.5.42 | RDMA |
+
+**mlx5_0** 是管理网卡（200G, MTU 1024, 10.0.0.x），**mlx5_1-4** 是 RDMA 高速网卡（400G, MTU 4096, 26.x）。
+
+### 跨集群 RDMA 连通性验证
+
+从 p1 ping d1 的 RDMA NIC 全部可达：
+```
+p1 → d1 eth1 (26.113.7.34): 0.134ms  ✅
+p1 → d1 eth2 (26.113.7.42): 0.083ms  ✅
+p1 → d1 eth3 (26.113.5.34): 0.122ms  ✅
+p1 → d1 eth4 (26.113.5.42): 0.094ms  ✅
+```
+
+### 失败机制
+
+当前 `IB_DEVICES=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4` 包含了管理网卡 mlx5_0。
+Mooncake transfer engine 尝试所有 local_nic × peer_nic 组合：
+
+- `mlx5_0 (10.0.0.x) → mlx5_1 (26.x)`：**跨网络不可达** → transport retry
+- `mlx5_2 (26.x) → mlx5_0 (10.0.0.x)`：**跨网络不可达** → transport retry
+- 仅 `mlx5_0 ↔ mlx5_0` 可达但 MTU 1024 性能极差
+
+每次 retry 超时 ~3.7s × 3 轮 ≈ **11s TTFT 开销**。
+
+### 各节点完整 IP 映射
+
+```
+Prefill p1 (118.196.12.86):
+  eth0/mlx5_0: 10.0.0.141/24   (管理)
+  eth1/mlx5_1: 26.113.7.66/29  (RDMA)
+  eth2/mlx5_2: 26.113.7.74/29  (RDMA)
+  eth3/mlx5_3: 26.113.5.66/29  (RDMA)
+  eth4/mlx5_4: 26.113.5.74/29  (RDMA)
+
+Prefill p2 (118.196.64.223):
+  eth0/mlx5_0: 10.0.0.140/24   (管理)
+  eth1/mlx5_1: 26.113.6.242/29 (RDMA)
+  eth2/mlx5_2: 26.113.6.250/29 (RDMA)
+  eth3/mlx5_3: 26.113.4.242/29 (RDMA)
+  eth4/mlx5_4: 26.113.4.250/29 (RDMA)
+
+Decode d1 (118.196.13.9):
+  eth0/mlx5_0: 10.0.0.145/24   (管理)
+  eth1/mlx5_1: 26.113.7.34/29  (RDMA)
+  eth2/mlx5_2: 26.113.7.42/29  (RDMA)
+  eth3/mlx5_3: 26.113.5.34/29  (RDMA)
+  eth4/mlx5_4: 26.113.5.42/29  (RDMA)
+
+Decode d2 + Router (118.196.12.139):
+  eth0/mlx5_0: 10.0.0.144/24   (管理)
+  eth1/mlx5_1: 26.113.96.178/29 (RDMA)
+  eth2/mlx5_2: 26.113.96.186/29 (RDMA)
+  eth3/mlx5_3: 26.113.98.178/29 (RDMA)
+  eth4/mlx5_4: 26.113.98.186/29 (RDMA)
+```
+
+### 修复
+
+**分离 NCCL 和 Mooncake 的 IB 设备配置：**
+
+- 第一次尝试：简单将 `IB_DEVICES` 从 `mlx5_0,...,mlx5_4` 改为 `mlx5_1,...,mlx5_4`
+  - 结果：**NCCL 初始化失败**（`ncclCommInitRank: internal error`），因为 `NCCL_IB_HCA` 也引用 `IB_DEVICES`，
+    NCCL 节点间 TP 通信需要 mlx5_0（10.0.0.x 管理网，节点间 TP 对等连接走此网络）
+
+- 最终方案：新增 `MOONCAKE_IB_DEVICES` 环境变量，与 `IB_DEVICES` 分离：
+  - `IB_DEVICES=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4` → `NCCL_IB_HCA`（NCCL TP 通信）
+  - `MOONCAKE_IB_DEVICES=mlx5_1,mlx5_2,mlx5_3,mlx5_4` → `--disaggregation-ib-device`（mooncake PD KV 传输）
+
+**修改的文件：**
+
+1. `pd-start.sh`:
+   - 新增 `MOONCAKE_IB_DEVICES` 变量（默认 `mlx5_1,mlx5_2,mlx5_3,mlx5_4`）
+   - `--disaggregation-ib-device` 使用 `$MOONCAKE_IB_DEVICES` 而非 `$IB_DEVICES`
+   - `NCCL_IB_HCA` 继续使用 `$IB_DEVICES`（包含 mlx5_0）
+
+2. `compose.pd-4node.pd-start.yaml`:
+   - `IB_DEVICES` 恢复为 `mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4`
+   - 新增 `MOONCAKE_IB_DEVICES: mlx5_1,mlx5_2,mlx5_3,mlx5_4`
+
+**预期效果：**
+- 消除所有跨网络 RDMA 失败和 retry 开销
+- Mooncake 从 200G/MTU-1024 (mlx5_0) 升级到 400G/MTU-4096 (mlx5_1-4)
+- NCCL 不受影响（继续使用所有 5 张 NIC）
+- TTFT 从 ~11.6s 降至 <1s，吞吐接近理论 2x
+
+### 验证结果 (2026-02-28)
+
+修复后 3 次短请求 TTFT 测试（经 Router，`stream=true`）：
+
+```
+Test 1: prompt="hi"            → ttfb=0.570s  (was 11.6s, ↓ 95%)
+Test 2: prompt="hello world"   → ttfb=1.238s  (↓ 89%)
+Test 3: prompt="What is 1+1?"  → ttfb=0.890s  (↓ 92%)
+```
+
+Prefill 日志确认：
+- **0 个 `transport retry` 错误**（修复前每请求 ~15-30 个）
+- Transfer throughput: 2.48 MB/s（稳定，无 0.00 MB/s 停滞）
+- 所有请求 200 OK，无失败
+
+注：2.48 MB/s 吞吐相对 400G 带宽仍很低，因为短 prompt KV cache 很小（几 KB）。
+长 prompt 场景下 KV 传输量大，预计吞吐会显著更高。
+
+### 完整 TTFT 对比（修复前 vs 修复后）
+
+连接 warm 后稳定测试（经 Router, `stream=true`, `max_tokens=8`, 请求间隔 3s）：
+
+```
+┌────────────┬────────────┬────────────┬────────────┐
+│ Prompt 长度 │ 修复前      │ 修复后      │ 变化       │
+├────────────┼────────────┼────────────┼────────────┤
+│ ~15 tok    │ ~11.6s     │ 0.349s     │ ↓ 97%      │
+│ ~100 tok   │ ~11.6s     │ 0.337s     │ ↓ 97%      │
+│ ~500 tok   │ ~11.6s     │ 0.344s     │ ↓ 97%      │
+│ ~1k tok    │ ~11.6s     │ 0.349s     │ ↓ 97%      │
+│ ~2k tok    │ ~11.6s     │ 0.364s     │ ↓ 97%      │
+│ ~4k tok    │ ~12-13s    │ 1.312s     │ ↓ 89%      │
+│ ~8k tok    │ ~12-14s    │ 2.506s     │ ↓ 80%      │
+│ ~16k tok   │ ~15-20s    │ 9.021s     │ ↓ 50%      │
+└────────────┴────────────┴────────────┴────────────┘
+```
+
+- 2k 以下：TTFT < 0.4s，基本不受 prompt 长度影响，瓶颈为 PD handoff 固定开销
+- 4k+：TTFT 随 prompt 长度增长，主要是 prefill compute + KV transfer（4 × 400G RDMA，实测 ~194 MB/s 聚合）
+- 16k：9s，其中大部分是 chunked prefill 计算（8192 chunk × 2 轮）+ KV 传输
+
+### 首次请求 warmup 效应
+
+首次对新 prompt pattern 发请求时，mooncake RDMA QP 连接尚未建立，需额外 2-3s（建 QP、地址解析等）。
+连续请求后 QP 复用，TTFT 稳定在正常水平。生产环境下可考虑：
+- 预热请求（系统启动后发几个空请求 warm RDMA 连接）
+- 或接受首个请求稍慢

@@ -120,7 +120,10 @@ PREFILL_MASTER_IP="${PREFILL_MASTER_IP:-10.0.0.141}"
 DECODE_MASTER_IP="${DECODE_MASTER_IP:-10.0.0.145}"
 
 # RDMA / RoCE
+# NCCL_IB_DEVICES: used for NCCL intra-cluster TP communication (includes management NIC mlx5_0)
+# MOONCAKE_IB_DEVICES: used for mooncake PD KV transfer (excludes mlx5_0 to avoid cross-network RDMA failures)
 IB_DEVICES="${IB_DEVICES:-mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4}"
+MOONCAKE_IB_DEVICES="${MOONCAKE_IB_DEVICES:-mlx5_1,mlx5_2,mlx5_3,mlx5_4}"
 
 # Speculative decoding
 # - Set SPEC_ALGO=none to disable.
@@ -300,7 +303,7 @@ log_kv "SPEC_ALGO" "${SPEC_ALGO_UPPER:-none}"
 COMMON_SERVER_ARGS=(
   --model-path "$MODEL_PATH"
   --disaggregation-transfer-backend mooncake
-  --disaggregation-ib-device "$IB_DEVICES"
+  --disaggregation-ib-device "$MOONCAKE_IB_DEVICES"
   --disaggregation-bootstrap-port "$BOOTSTRAP_PORT"
   --host "$LOCAL_IP"
   --trust-remote-code
@@ -400,6 +403,14 @@ case "$ROLE" in
     ROUTER_DISABLE_CIRCUIT_BREAKER="${ROUTER_DISABLE_CIRCUIT_BREAKER:-1}"
     ROUTER_QUEUE_TIMEOUT_SECS="${ROUTER_QUEUE_TIMEOUT_SECS:-120}"
 
+    # Health checks (worker registry)
+    # If decode is marked unhealthy due to intermittent 10.x connectivity/jitter, relax timeouts or disable.
+    ROUTER_DISABLE_HEALTH_CHECK="${ROUTER_DISABLE_HEALTH_CHECK:-0}"
+    ROUTER_HEALTH_CHECK_TIMEOUT_SECS="${ROUTER_HEALTH_CHECK_TIMEOUT_SECS:-}"
+    ROUTER_HEALTH_CHECK_INTERVAL_SECS="${ROUTER_HEALTH_CHECK_INTERVAL_SECS:-}"
+    ROUTER_HEALTH_FAILURE_THRESHOLD="${ROUTER_HEALTH_FAILURE_THRESHOLD:-}"
+    ROUTER_HEALTH_SUCCESS_THRESHOLD="${ROUTER_HEALTH_SUCCESS_THRESHOLD:-}"
+
     log_kv "PREFILL_HTTP" "$PREFILL_HTTP"
     log_kv "DECODE_HTTP" "$DECODE_HTTP"
     log_kv "ROUTER_LISTEN" "${ROUTER_HOST}:${ROUTER_PORT}"
@@ -438,6 +449,22 @@ case "$ROLE" in
     fi
     if [[ -n "$ROUTER_QUEUE_TIMEOUT_SECS" ]]; then
       ROUTER_ARGS+=(--queue-timeout-secs "$ROUTER_QUEUE_TIMEOUT_SECS")
+    fi
+
+    if bool_env_true "$ROUTER_DISABLE_HEALTH_CHECK"; then
+      ROUTER_ARGS+=(--disable-health-check)
+    fi
+    if [[ -n "$ROUTER_HEALTH_CHECK_TIMEOUT_SECS" ]]; then
+      ROUTER_ARGS+=(--health-check-timeout-secs "$ROUTER_HEALTH_CHECK_TIMEOUT_SECS")
+    fi
+    if [[ -n "$ROUTER_HEALTH_CHECK_INTERVAL_SECS" ]]; then
+      ROUTER_ARGS+=(--health-check-interval-secs "$ROUTER_HEALTH_CHECK_INTERVAL_SECS")
+    fi
+    if [[ -n "$ROUTER_HEALTH_FAILURE_THRESHOLD" ]]; then
+      ROUTER_ARGS+=(--health-failure-threshold "$ROUTER_HEALTH_FAILURE_THRESHOLD")
+    fi
+    if [[ -n "$ROUTER_HEALTH_SUCCESS_THRESHOLD" ]]; then
+      ROUTER_ARGS+=(--health-success-threshold "$ROUTER_HEALTH_SUCCESS_THRESHOLD")
     fi
 
     exec python3 -m sglang_router.launch_router "${ROUTER_ARGS[@]}"
