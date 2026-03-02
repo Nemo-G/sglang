@@ -1,0 +1,55 @@
+# GLM-5-FP8 DP instance (2-node TP=16) — align with ref (10.0.0.39)
+#
+# Deploy:
+#   Head node:   DIST_INIT_ADDR=<head_ip>:20000 docker compose -f compose.dp.yaml up -d sglang-head
+#   Worker node: DIST_INIT_ADDR=<head_ip>:20000 docker compose -f compose.dp.yaml up -d sglang-worker
+
+x-sglang-env: &sglang-env
+  CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+  NCCL_SOCKET_IFNAME: eth0
+  GLOO_SOCKET_IFNAME: eth0
+  # DeepGEMM JIT — persist compiled kernels across container recreate
+  SGLANG_ENABLE_JIT_DEEPGEMM: "true"
+  SGLANG_JIT_DEEPGEMM_PRECOMPILE: "false"
+  SGLANG_JIT_DEEPGEMM_FAST_WARMUP: "true"
+  SGLANG_DG_CACHE_DIR: /mnt/deep_gemm_cache
+  SGLANG_WARMUP_TIMEOUT: "1800"
+  DIST_INIT_ADDR: ${DIST_INIT_ADDR:?set DIST_INIT_ADDR=<head_internal_ip>:20000}
+
+x-sglang-common: &sglang-common
+  image: docker.1ms.run/lmsysorg/sglang:glm5-hopper
+  restart: unless-stopped
+  network_mode: host
+  ipc: host
+  privileged: true
+  shm_size: 100g
+  security_opt:
+    - seccomp:unconfined
+  stdin_open: true
+  tty: true
+  cap_add:
+    - ALL
+  ulimits:
+    memlock: -1
+    stack: 67108864
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+  volumes:
+    - /mnt:/mnt
+  environment: *sglang-env
+
+services:
+  sglang-head:
+    <<: *sglang-common
+    container_name: sglang-head
+    entrypoint: ["/bin/bash", "/mnt/sglang/start-head.sh"]
+
+  sglang-worker:
+    <<: *sglang-common
+    container_name: sglang-worker
+    entrypoint: ["/bin/bash", "/mnt/sglang/start-worker.sh"]

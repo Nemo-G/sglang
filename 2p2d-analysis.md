@@ -1042,3 +1042,146 @@ Prefill 日志确认：
 连续请求后 QP 复用，TTFT 稳定在正常水平。生产环境下可考虑：
 - 预热请求（系统启动后发几个空请求 warm RDMA 连接）
 - 或接受首个请求稍慢
+
+---
+
+## 吞吐分析 (2026-02-28)
+
+### 问题：改动后 benchmark 吞吐下降
+
+用户 benchmark：16 × 65k input tokens, ~1024 output tokens, rate=2.0
+
+**原配置 (bda5aba19: "decode no EAGLE 128 req") → 33.9 tok/s output**
+**我的改动 (a6b061834) → 30.91 tok/s output — 变差了！**
+
+### 原因分析
+
+#### 关键配置差异
+
+| 参数 | 原配置 (33.9 tok/s) | 错误改动 (30.91 tok/s) |
+|------|---------------------|----------------------|
+| Decode SPEC_ALGO | **none** | EAGLE |
+| Decode MAX_RUNNING_REQUESTS | **128** | 64 |
+| Decode CUDA_GRAPH_MAX_BS | **128** | 64 |
+| Prefill MAX_RUNNING_REQUESTS | 256 (default) | 64 |
+| MOONCAKE_IB_DEVICES | 无（和IB_DEVICES一样） | mlx5_1-4 (新增) |
+
+#### 三个错误：
+
+1. **Decode 恢复了 EAGLE**：原配置明确 `SPEC_ALGO=none`。EAGLE 在 decode 端增加 draft model forward + tree attention 开销，对吞吐有害。
+2. **MAX_RUNNING_REQUESTS 砍半**：128→64 降低了批处理容量。
+3. **EAGLE prefill + none decode 不兼容**：mooncake 传输时 `dst_kv_ptrs[layer_id]` IndexError — prefill 有 draft model 的 KV 层，decode 没有，层数不匹配导致崩溃。
+
+#### 一个正确改动（保留）：
+
+- **MOONCAKE_IB_DEVICES 分离**：修复了 RDMA 跨网络问题，TTFT 从 11.6s→0.35s
+
+### 修复后配置
+
+```yaml
+# 公共默认
+SPEC_ALGO: none            # 全节点一致，避免层数不匹配
+MOONCAKE_IB_DEVICES: mlx5_1,mlx5_2,mlx5_3,mlx5_4  # 修复 RDMA
+
+# Decode 覆盖
+SPEC_ALGO: none
+MEM_FRACTION_STATIC: 0.85
+MAX_RUNNING_REQUESTS: 128
+DECODE_CUDA_GRAPH_MAX_BS: 128
+```
+
+### 修复后验证 (2026-02-28 03:47-03:49)
+
+短 prompt 并发吞吐测试（非 65k 长 prompt）：
+
+```
+┌──────────┬──────────┬──────────────┬──────────────┐
+│ 并发数    │ 总 tokens│ 总耗时       │ 输出吞吐      │
+├──────────┼──────────┼──────────────┼──────────────┤
+│ 8        │ 2,048    │ 13.8s        │ ~148 tok/s   │
+│ 16       │ 7,410    │ 29.9s        │ ~248 tok/s   │
+└──────────┴──────────┴──────────────┴──────────────┘
+```
+
+Decode batch logs 确认：
+- 8 并发: 183 tok/s
+- 13 并发: 233 tok/s
+- CUDA graph: True
+
+### 用户 65k benchmark 吞吐 33.9 tok/s 的本质
+
+33.9 tok/s 并非 decode 速率，而是 **总输出 / 总时间**：
+
+```
+总输入 = 16 × 65,536 = 1,048,576 tokens
+Prefill 处理速率 ≈ 2,170 tok/s input
+Prefill 总耗时 ≈ 1,048,576 / 2,170 ≈ 483s（≈ benchmark duration）
+输出 tokens = 16,384
+"输出吞吐" = 16,384 / 483 ≈ 33.9 tok/s
+```
+
+**99% 时间花在 prefill**，decode 只是在等 prefill 把 KV 传过来。
+
+### 吞吐提升方向
+
+对于 65k 长 prompt workload，瓶颈是 prefill compute：
+
+1. ~~**开启 piecewise CUDA graph**~~: NSA attention backend 不兼容 torch.compile，capture 时 graph break 导致 crash
+2. **增大 chunked_prefill_size**: 8192→16384（已部署），减少 50% 调度轮次
+3. **增大 max_prefill_tokens**: 16384→32768（已部署），允许更多 batching
+
+### 根本问题：2P2D 在 prefill-heavy workload 下 = 2 节点
+
+```
+2P2D (4 nodes):  2 prefill nodes (TP=16) + 2 decode nodes (TP=16, 空闲)
+                 → prefill 算力 = 2 节点 baseline → 吞吐 ≈ baseline
+
+DP=2 (4 nodes):  2 × TP=16 独立实例
+                 → 吞吐 ≈ 2× baseline
+```
+
+PD 分离对 65k input workload 完全无益 — decode 节点 99% 时间空闲。
+唯一适用场景是 TTFT 优先的在线交互（短 prompt 0.35s TTFT）。
+
+---
+
+## DP=N 部署方案 (2026-02-28)
+
+### 目标
+
+8-10 个 H20 节点（每节点 8 卡），GLM-5-FP8 需要 TP=16（2 节点），最大化吞吐。
+
+### 架构
+
+```
+N instances × TP=16 (2 nodes each) + 1 SGLang Router (load balancer)
+
+┌─────────┐
+│  Router  │ (cache_aware policy)
+└──┬──┬──┬─┘
+   │  │  │
+┌──▼┐┌▼──┐┌▼──┐
+│I1 ││I2 ││I_N│  每个 = 2 nodes, TP=16, 独立 serve
+└───┘└───┘└───┘
+```
+
+### 节点分配
+
+| Nodes | Instances | 预期吞吐 |
+|-------|-----------|----------|
+| 4     | DP=2      | ~70 tok/s |
+| 6     | DP=3      | ~105 tok/s |
+| 8     | DP=4      | ~140 tok/s |
+| 10    | DP=5      | ~175 tok/s |
+
+### 部署脚本
+
+`pd_glm5_pd/dp-deploy.sh` — 一键部署/停止/测试
+
+```bash
+# 编辑 INSTANCES 数组添加节点对
+./dp-deploy.sh up      # 启动所有实例 + router
+./dp-deploy.sh status  # 检查健康状态
+./dp-deploy.sh test    # 快速吞吐测试
+./dp-deploy.sh down    # 停止所有
+```

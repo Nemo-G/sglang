@@ -1,0 +1,79 @@
+# pssh / pscp scratchpad (commands tried + outcomes)
+
+Date: 2026-02-27
+
+## Known host list
+
+Public hosts (5):
+
+- 118.196.12.139
+- 118.196.13.9
+- 14.103.251.161
+- 118.196.64.223
+- 118.196.12.86
+
+SSH options used (as provided by user):
+
+- user: root
+- key: ~/.ssh/ssh_private_key
+- StrictHostKeyChecking=no
+
+## Mapping check (SUCCESS)
+
+Command:
+
+parallel-ssh -i -l root -x "-i ~/.ssh/ssh_private_key -o StrictHostKeyChecking=no" \
+  -H "118.196.12.139 118.196.13.9 14.103.251.161 118.196.64.223 118.196.12.86" \
+  "echo \"=== \$(hostname) ===\"; echo -n eth0=; ip -4 -o addr show dev eth0 | grep -oE \"10\\.[0-9\\.]+/[0-9]+\" | head -n1 || true; echo containers:; docker ps --format \"{{.Names}}\" | grep -E \"^glm5-pd-\" || true; echo"
+
+Observed output (summary):
+
+- 118.196.12.86 -> eth0 10.0.0.141 -> glm5-pd-p1
+- 118.196.64.223 -> eth0 10.0.0.140 -> glm5-pd-p2
+- 118.196.13.9 -> eth0 10.0.0.145 -> glm5-pd-d1
+- 118.196.12.139 -> eth0 10.0.0.144 -> glm5-pd-d2 + glm5-pd-router
+- 14.103.251.161 -> eth0 10.0.0.146 -> no glm5-pd-* containers
+
+## Tool availability (curl/python3) (SUCCESS)
+
+Command:
+
+parallel-ssh -i -l root -x "-i ~/.ssh/ssh_private_key -o StrictHostKeyChecking=no" \
+  -H "118.196.12.139 118.196.13.9 14.103.251.161 118.196.64.223 118.196.12.86" \
+  "echo === \$(hostname) ===; (command -v curl >/dev/null 2>&1 && echo curl=ok || echo curl=missing); (command -v python3 >/dev/null 2>&1 && echo python3=ok || echo python3=missing)"
+
+Observed: curl=ok, python3=ok on all 5 hosts.
+
+## /server_info probing attempt (FAILED: quoting)
+
+Attempted to run python inside docker exec via pssh; quotes inside python3 -c were not preserved.
+Symptoms:
+- python code arrived as: os.environ[LOCAL_IP] instead of os.environ["LOCAL_IP"]
+- resulted in SyntaxError / NameError
+
+This indicates that using nested quoting (pssh -> docker exec -> python3 -c "...") is fragile.
+
+## /server_info probing attempt (FAILED: complex quoting)
+
+Tried to fetch /server_info via curl and parse with python3 -c; some variants hit:
+- unexpected EOF while looking for matching quotes
+- NameError from python due to broken quoting around string literals
+
+## Next planned approach (not yet executed)
+
+Use host-level curl (no docker exec) + python parsing, but keep python code trivial.
+If quoting remains problematic, fallback to:
+- curl to file + python3 script file on remote host
+- or curl + grep (coarse extraction)
+
+## parallel-scp syntax (reference)
+
+parallel-scp usage:
+- parallel-scp [OPTIONS] local remote
+- Example from help: pscp -h hosts.txt -l irb2 foo.txt /home/irb2/foo.txt
+
+Useful options:
+- -H "host1 host2 ..." (add host entries)
+- -l root
+- -x "-i <key> -o StrictHostKeyChecking=no" (extra ssh args)
+- -r (recursive)

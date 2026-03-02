@@ -36,8 +36,16 @@ x-sglang-env-common: &sglang-env-common
   SGLANG_WARMUP_TIMEOUT: ${SGLANG_WARMUP_TIMEOUT:-1800}
 
   # Prefill tuning knobs consumed by pd-start.sh
+  # Piecewise CUDA graph: incompatible with NSA attention backend (torch compile graph break).
+  # Keep disabled until SGLang adds NSA support for piecewise CG.
   PREFILL_ENABLE_PIECEWISE_CUDA_GRAPH: ${PREFILL_ENABLE_PIECEWISE_CUDA_GRAPH:-0}
-  PREFILL_PIECEWISE_CUDA_GRAPH_MAX_TOKENS: ${PREFILL_PIECEWISE_CUDA_GRAPH_MAX_TOKENS:-8192}
+  PREFILL_PIECEWISE_CUDA_GRAPH_MAX_TOKENS: ${PREFILL_PIECEWISE_CUDA_GRAPH_MAX_TOKENS:-16384}
+
+  # Chunked prefill: larger chunks = fewer rounds per request.
+  # 65k input / 8192 = 8 rounds → / 16384 = 4 rounds (2x fewer scheduling steps)
+  PREFILL_CHUNKED_PREFILL_SIZE: ${PREFILL_CHUNKED_PREFILL_SIZE:-16384}
+  # Global per-step token budget: must be >= chunked_prefill_size
+  PREFILL_MAX_PREFILL_TOKENS: ${PREFILL_MAX_PREFILL_TOKENS:-32768}
 
   # Spec V2: enables overlap scheduling with EAGLE for higher decode throughput
   SGLANG_ENABLE_SPEC_V2: ${SGLANG_ENABLE_SPEC_V2:-true}
@@ -58,8 +66,9 @@ x-sglang-env-common: &sglang-env-common
   DECODE_DIST_PORT: 20010
 
   # Speculative decoding
-  # For TTFT tuning: set SPEC_ALGO=none (typically reduces PD transfer bytes if draft KV would be transferred).
-  SPEC_ALGO: ${SPEC_ALGO:-EAGLE}
+  # In PD mode, EAGLE prefill + none decode is INCOMPATIBLE (KV layer count mismatch in mooncake transfer).
+  # Must use same SPEC_ALGO on both sides. Use "none" for throughput-optimized PD setup.
+  SPEC_ALGO: ${SPEC_ALGO:-none}
   SPEC_NUM_STEPS: ${SPEC_NUM_STEPS:-3}
   SPEC_EAGLE_TOPK: ${SPEC_EAGLE_TOPK:-1}
   SPEC_NUM_DRAFT_TOKENS: ${SPEC_NUM_DRAFT_TOKENS:-4}
@@ -104,27 +113,11 @@ services:
     <<: *sglang-common
     container_name: glm5-pd-p1
     entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/pd-start.sh", "--role", "p1"]
-    environment:
-      <<: *sglang-env-common
-      # EAGLE enabled (restore speculative path)
-      SPEC_ALGO: EAGLE
-      SPEC_NUM_STEPS: 3
-      SPEC_EAGLE_TOPK: 1
-      SPEC_NUM_DRAFT_TOKENS: 4
-      # Make prefill concurrency explicit (avoid auto-reset surprises)
-      PREFILL_MAX_RUNNING_REQUESTS: 64
 
   p2:
     <<: *sglang-common
     container_name: glm5-pd-p2
     entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/pd-start.sh", "--role", "p2"]
-    environment:
-      <<: *sglang-env-common
-      SPEC_ALGO: EAGLE
-      SPEC_NUM_STEPS: 3
-      SPEC_EAGLE_TOPK: 1
-      SPEC_NUM_DRAFT_TOKENS: 4
-      PREFILL_MAX_RUNNING_REQUESTS: 64
 
   d1:
     <<: *sglang-common
@@ -132,14 +125,12 @@ services:
     entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/pd-start.sh", "--role", "d1"]
     environment:
       <<: *sglang-env-common
-      # EAGLE enabled (restore speculative path)
-      SPEC_ALGO: EAGLE
-      SPEC_NUM_STEPS: 3
-      SPEC_EAGLE_TOPK: 1
-      SPEC_NUM_DRAFT_TOKENS: 4
+      # SPEC_ALGO must match prefill (both none). EAGLE prefill + none decode is incompatible
+      # (mooncake KV layer count mismatch → dst_kv_ptrs IndexError).
+      SPEC_ALGO: none
       MEM_FRACTION_STATIC: 0.85
-      MAX_RUNNING_REQUESTS: 64
-      DECODE_CUDA_GRAPH_MAX_BS: 64
+      MAX_RUNNING_REQUESTS: 128
+      DECODE_CUDA_GRAPH_MAX_BS: 128
 
   d2:
     <<: *sglang-common
@@ -147,14 +138,10 @@ services:
     entrypoint: ["/bin/bash", "/mnt/glm5-sglang-2p2d/pd-start.sh", "--role", "d2"]
     environment:
       <<: *sglang-env-common
-      # EAGLE enabled (restore speculative path)
-      SPEC_ALGO: EAGLE
-      SPEC_NUM_STEPS: 3
-      SPEC_EAGLE_TOPK: 1
-      SPEC_NUM_DRAFT_TOKENS: 4
+      SPEC_ALGO: none
       MEM_FRACTION_STATIC: 0.85
-      MAX_RUNNING_REQUESTS: 64
-      DECODE_CUDA_GRAPH_MAX_BS: 64
+      MAX_RUNNING_REQUESTS: 128
+      DECODE_CUDA_GRAPH_MAX_BS: 128
 
   router:
     <<: *sglang-common
@@ -185,7 +172,7 @@ services:
       # Disable circuit breaker: requests queue instead of being rejected on worker failures
       ROUTER_DISABLE_CIRCUIT_BREAKER: ${ROUTER_DISABLE_CIRCUIT_BREAKER:-1}
       # Queue timeout: how long a request can wait in queue before 429
-      ROUTER_QUEUE_TIMEOUT_SECS: ${ROUTER_QUEUE_TIMEOUT_SECS:-120}
+      ROUTER_QUEUE_TIMEOUT_SECS: ${ROUTER_QUEUE_TIMEOUT_SECS:-600}
 
       # Health check tuning
       # If decode is falsely marked unhealthy, relax these settings (or set ROUTER_DISABLE_HEALTH_CHECK=1 for debugging).
