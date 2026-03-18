@@ -12,15 +12,25 @@ Date: 2026-02-27
 - Network: RoCE RDMA
 - Router: SGLang Router (SMG)
 
-## Current Live Mapping (Public IP -> eth0 10.* -> Role)
+## Current Live Mapping (Public IP -> Internal IP -> Host -> Container) (updated 2026-03-11)
 
-Verified by SSH + `ip addr` + `docker ps` on 5 hosts:
+Verified by SSH + `ip addr` + `docker ps` on current GLM5 nodes:
 
-- `118.196.12.86` -> `10.0.0.141` -> `glm5-pd-p1` (prefill master / rank0)
-- `118.196.64.223` -> `10.0.0.140` -> `glm5-pd-p2` (prefill worker / rank1)
-- `118.196.13.9` -> `10.0.0.145` -> `glm5-pd-d1` (decode master / rank0)
-- `118.196.12.139` -> `10.0.0.144` -> `glm5-pd-d2` (decode worker / rank1) + `glm5-pd-router` (router)
-- `14.103.251.161` -> `10.0.0.146` -> (no `glm5-pd-*` container running; extra node)
+- Group 1
+  - `14.103.197.243` -> `10.0.0.39` -> `codely-h20-05` -> `sglang-head`
+  - `14.103.250.191` -> `10.0.0.41` -> `codely-h20-04` -> `sglang-worker`
+- Group 2
+  - `118.196.12.86` -> `10.0.0.141` -> `codely-h20-13` -> `sglang-head`
+  - `118.196.64.223` -> `10.0.0.140` -> `codely-h20-12` -> `sglang-worker`
+- Group 3
+  - `118.196.13.9` -> `10.0.0.145` -> `codely-h20-10` -> `sglang-head`
+  - `118.196.12.139` -> `10.0.0.144` -> `codely-h20-09` -> `sglang-worker`
+- Group 4
+  - `14.103.249.99` -> `10.0.0.43` -> `codely-h20-06` -> `glm-head`
+  - `14.103.252.188` -> `10.0.0.42` -> `codely-h20-07` -> `glm-worker`
+
+Spare node:
+- `14.103.251.161` -> `10.0.0.146` -> `codely-h20-11` -> (no `glm5/sglang/router` container)
 
 ## Deployment / Push (parallel-ssh / parallel-scp)
 
@@ -28,13 +38,17 @@ This section documents a reproducible way to "push" the 2p2d1r deployment artifa
 
 ### Host List
 
-Public hosts (5):
+Public hosts for current 4-group GLM5 deployment (8 + 1 spare):
 
-- 118.196.12.139 (d2 + router)
-- 118.196.13.9 (d1)
-- 14.103.251.161 (extra)
-- 118.196.64.223 (p2)
-- 118.196.12.86 (p1)
+- 14.103.197.243 (group1 head, `sglang-head`)
+- 14.103.250.191 (group1 worker, `sglang-worker`)
+- 118.196.12.86 (group2 head, `sglang-head`)
+- 118.196.64.223 (group2 worker, `sglang-worker`)
+- 118.196.13.9 (group3 head, `sglang-head`)
+- 118.196.12.139 (group3 worker, `sglang-worker`)
+- 14.103.249.99 (group4 head, `glm-head`)
+- 14.103.252.188 (group4 worker, `glm-worker`)
+- 14.103.251.161 (spare)
 
 SSH options (as provided by user):
 

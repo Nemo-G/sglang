@@ -151,35 +151,225 @@ DIST_INIT_ADDR=10.0.0.141:20000 docker compose -f /mnt/sglang/compose.dp.yaml up
 
 ---
 
-## All Available Nodes
+## All Available Nodes (updated 2026-03-11)
 
 | Hostname | Public IP | Internal IP | Current State |
 |---|---|---|---|
-| codely-h20-05 | 14.103.197.243 | 10.0.0.39 | **Instance 1 head** (reference, sglang-head) |
-| codely-h20-04 | 14.103.250.191 | 10.0.0.41 | **Instance 1 worker** (reference, sglang-worker) |
-| codely-h20-13 | 118.196.12.86 | 10.0.0.141 | **Instance 2 head** (optimized, sglang-head) |
-| codely-h20-12 | 118.196.64.223 | 10.0.0.140 | **Instance 2 worker** (optimized, sglang-worker) |
-| codely-h20-10 | 118.196.13.9 | 10.0.0.145 | Available (dcgm-exporter only) |
-| codely-h20-09 | 118.196.12.139 | 10.0.0.144 | Available (dcgm-exporter only) |
-| codely-h20-11 | 14.103.251.161 | 10.0.0.146 | Available (empty) |
+| codely-h20-05 | 14.103.197.243 | 10.0.0.39 | **Group 1 head** (`sglang-head`) |
+| codely-h20-04 | 14.103.250.191 | 10.0.0.41 | **Group 1 worker** (`sglang-worker`) |
+| codely-h20-13 | 118.196.12.86 | 10.0.0.141 | **Group 2 head** (`sglang-head`) |
+| codely-h20-12 | 118.196.64.223 | 10.0.0.140 | **Group 2 worker** (`sglang-worker`) |
+| codely-h20-10 | 118.196.13.9 | 10.0.0.145 | **Group 3 head** (`sglang-head`) |
+| codely-h20-09 | 118.196.12.139 | 10.0.0.144 | **Group 3 worker** (`sglang-worker`) |
+| codely-h20-06 | 14.103.249.99 | 10.0.0.43 | **Group 4 head** (`glm-head`) |
+| codely-h20-07 | 14.103.252.188 | 10.0.0.42 | **Group 4 worker** (`glm-worker`) |
+| codely-h20-11 | 14.103.251.161 | 10.0.0.146 | Spare (no glm5/sglang/router container) |
 
-Total: 7 nodes (8x H20 each), 56 GPUs
+Total: 9 nodes (8x H20 each), 72 GPUs
 
 ---
 
-## DP=3 Deployment Plan
+## DP=4 Current Deployment Layout (for batch ops)
 
-### Instance Layout
+### Compose/YAML + entrypoint (实际生效的 start-*.sh)
 
-| Instance | Head (rank 0) | Worker (rank 1) | dist-init-addr | HTTP |
-|---|---|---|---|---|
-| 1 (reference) | h20-05 / 10.0.0.39 | h20-04 / 10.0.0.41 | 10.0.0.39:20000 | http://10.0.0.39:8000 |
-| 2 (optimized) | h20-13 / 10.0.0.141 | h20-12 / 10.0.0.140 | 10.0.0.141:20000 | http://10.0.0.141:8000 |
-| 3 (pending) | h20-10 / 10.0.0.145 | h20-09 / 10.0.0.144 | 10.0.0.145:20000 | http://10.0.0.145:8000 |
+- Group 1 (head=10.0.0.39): `compose.dp.128k.lpm.88.yaml`
+  - head: `/mnt/sglang/start-head-128k-lpm-88.sh`
+  - worker: `/mnt/sglang/start-worker-128k-lpm-88.sh`
+- Group 2 (head=10.0.0.141): `compose.dp.yaml`
+  - head: `/mnt/sglang/start-head.sh`
+  - worker: `/mnt/sglang/start-worker.sh`
+- Group 3 (head=10.0.0.145): `compose.dp.yaml`
+  - head: `/mnt/sglang/start-head.sh`
+  - worker: `/mnt/sglang/start-worker.sh`
 
-Router (pending): h20-11 / 10.0.0.146 (14.103.251.161)
-- Workers: http://10.0.0.39:8000, http://10.0.0.141:8000, http://10.0.0.145:8000
-- Policy: cache_aware
+| Group | Head (rank 0) | Worker (rank 1) | dist-init-addr | HTTP | Container names | Served model id | Context length |
+|---|---|---|---|---|---|---|---|
+| 1 | h20-05 / 10.0.0.39 (14.103.197.243) | h20-04 / 10.0.0.41 (14.103.250.191) | 10.0.0.39:20000 | http://10.0.0.39:8000 | `sglang-head` / `sglang-worker` | `glm-5-fp8-128k` | `139264` |
+| 2 | h20-13 / 10.0.0.141 (118.196.12.86) | h20-12 / 10.0.0.140 (118.196.64.223) | 10.0.0.141:20000 | http://10.0.0.141:8000 | `sglang-head` / `sglang-worker` | `glm-5-fp8-64k` | `73728` |
+| 3 | h20-10 / 10.0.0.145 (118.196.13.9) | h20-09 / 10.0.0.144 (118.196.12.139) | 10.0.0.145:20000 | http://10.0.0.145:8000 | `sglang-head` / `sglang-worker` | `glm-5-fp8-64k` | `73728` |
+| 4 | h20-06 / 10.0.0.43 (14.103.249.99) | h20-07 / 10.0.0.42 (14.103.252.188) | 10.0.0.43:20000 | http://10.0.0.43:8000 | `glm-head` / `glm-worker` | `glm-5-fp8-200k` | `202752` (unchanged) |
+
+Spare node: h20-11 / 10.0.0.146 (14.103.251.161)
+
+## 2026-03-11 部署执行记录（64k/64k/128k + 1组200k保留）
+
+### 变更目标
+
+- 按请求分布将 4 组 GLM5 调整为：
+  - Group 1: `128k`
+  - Group 2: `64k`
+  - Group 3: `64k`
+  - Group 4: `200k`（不变）
+- 通过 `--served-model-name` 增加 suffix 区分 context 档位，便于路由与观测：
+  - `glm-5-fp8-128k`
+  - `glm-5-fp8-64k`
+  - `glm-5-fp8-200k`
+
+### 本地脚本变更
+
+更新文件：
+- `pd_glm5_pd/start-head.sh`
+- `pd_glm5_pd/start-worker.sh`
+
+关键逻辑：根据 `DIST_INIT_ADDR` 的 head IP 选择 `CONTEXT_LENGTH` 和 `SERVED_MODEL_NAME`：
+- `10.0.0.39` -> `139264` + `glm-5-fp8-128k`
+- `10.0.0.141` / `10.0.0.145` -> `73728` + `glm-5-fp8-64k`
+- 其他 -> `202752` + `glm-5-fp8-200k`（兜底）
+
+启动参数包含：
+- `--served-model-name "${SERVED_MODEL_NAME}"`
+- `--context-length "${CONTEXT_LENGTH}"`
+- `--enable-metrics`
+
+### 推送与重启（仅前三组）
+
+推送到 6 台机器 `/mnt/sglang/`：
+- `compose.dp.yaml`
+- `start-head.sh`
+- `start-worker.sh`
+
+并执行：
+- `chmod +x /mnt/sglang/start-head.sh /mnt/sglang/start-worker.sh`
+- 按组重建 `sglang-worker` / `sglang-head`（`docker rm -f` + `docker compose up -d`）
+- 第4组 `glm-head/glm-worker` 未重启、未改动
+
+### 验证结果
+
+#### Group 1 (h20-05/h20-04)
+- `model_id=glm-5-fp8-128k`
+- `context_len=139264`
+- `/metrics` -> `HTTP 200`
+
+#### Group 2 (h20-13/h20-12)
+- `model_id=glm-5-fp8-64k`
+- `context_len=73728`
+- `/metrics` -> `HTTP 200`
+
+#### Group 3 (h20-10/h20-09)
+- `model_id=glm-5-fp8-64k`
+- `context_len=73728`
+- `/metrics` -> `HTTP 200`
+
+### 2026-03-11 夜间复核与 G2 64k 对照组更新
+
+#### Group3 实机生效配置复核（docker inspect + 容器进程）
+- 当前容器 entrypoint:
+  - head: `/mnt/sglang/start-head.sh`
+  - worker: `/mnt/sglang/start-worker.sh`
+- 当前实机生效参数（`/get_server_info`）:
+  - `context_length=73728`
+  - `max_running_requests=48`
+  - `chunked_prefill_size=8192`
+  - `max_prefill_tokens=16384`
+  - `mem_fraction_static=0.9`
+  - `disable_overlap_schedule=True`
+- 结论：Group3 当前运行的是“旧参数档”（非 `start-*-64k.sh`）。
+
+#### G2 基于 G3 baseline 的 64k A/B 改动（已回退）
+改动目标：在保持 G3 baseline 风格前提下，仅提高 prefill chunk 能力（用于对照）。
+
+新增文件（本地与远端 `/mnt/sglang/`）：
+- `pd_glm5_pd/start-head-64k-g2ab.sh`
+- `pd_glm5_pd/start-worker-64k-g2ab.sh`
+- `pd_glm5_pd/compose.dp.64k.g2ab.yaml`
+
+部署方式：
+- head (`10.0.0.141`):
+  - `DIST_INIT_ADDR=10.0.0.141:20000 docker compose -f /mnt/sglang/compose.dp.64k.g2ab.yaml up -d --force-recreate sglang-head`
+- worker (`10.0.0.140`):
+  - `DIST_INIT_ADDR=10.0.0.141:20000 docker compose -f /mnt/sglang/compose.dp.64k.g2ab.yaml up -d --force-recreate sglang-worker`
+
+对照配置（当时生效，`10.0.0.141`）：
+- Group3 baseline：`48 / 8192 / 16384 / 0.9 / overlap off`
+- Group2 A/B：`48 / 12288 / 24576 / 0.9 / overlap off`
+
+结论：对照组整体指标不如 Group3 baseline，因此已将 Group2 统一回 Group3 baseline（当前生效）：
+- `model_id=glm-5-fp8-64k`
+- `context_length=73728`
+- `max_running_requests=48`
+- `chunked_prefill_size=8192`
+- `max_prefill_tokens=16384`
+- `mem_fraction_static=0.9`
+- `disable_overlap_schedule=True`
+
+#### G1 (128k) 启用 circuit breaker + LPM（agent loop 场景）
+背景：出现 `#queue-req` 长、甚至 fail to serve 的情况，需要通过限制排队长度（fast-fail）避免请求等待分钟级；agent loop 有较高 prefix cache 命中，适合使用 `schedule_policy=lpm`。
+
+注意：当前代码要求 `--max-queued-requests >= 1`（无法设置为 0）。
+
+新增文件（本地与远端 `/mnt/sglang/`）：
+- `pd_glm5_pd/start-head-128k-lpm-88.sh`
+- `pd_glm5_pd/start-worker-128k-lpm-88.sh`
+- `pd_glm5_pd/compose.dp.128k.lpm.88.yaml`
+
+部署方式：
+- head (`10.0.0.39`):
+  - `DIST_INIT_ADDR=10.0.0.39:20000 docker compose -f /mnt/sglang/compose.dp.128k.lpm.88.yaml up -d --force-recreate sglang-head`
+- worker (`10.0.0.41`):
+  - `DIST_INIT_ADDR=10.0.0.39:20000 docker compose -f /mnt/sglang/compose.dp.128k.lpm.88.yaml up -d --force-recreate sglang-worker`
+
+部署后实机生效（`10.0.0.39`）：
+- `model_id=glm-5-fp8-128k`
+- `context_length=139264`
+- `max_running_requests=8`
+- `max_queued_requests=8`
+- `schedule_policy=lpm`
+- `mem_fraction_static=0.9`
+
+#### G4 (200k) 启用 circuit breaker + LPM
+背景：G4 出现 `#queue-req` 长达 15-16，需要限制排队长度避免请求等待过久。
+
+注意：G4 不使用 compose，而是直接通过 `docker run` 启动容器，entrypoint 指向 `/mnt/sglang/` 下的脚本。
+
+新增文件（本地与远端 `/mnt/sglang/`）：
+- `pd_glm5_pd/start-head-glm-lpm-88.sh`
+- `pd_glm5_pd/start-worker-glm-lpm-88.sh`
+
+部署方式（直接 docker run，无 compose）：
+```bash
+# head (10.0.0.43):
+docker run -d --restart unless-stopped --network host --ipc host --privileged \
+  --shm-size 100g --security-opt seccomp=unconfined --cap-add ALL \
+  --ulimit memlock=-1 --ulimit stack=67108864 --gpus all \
+  -v /mnt:/mnt \
+  -e CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+  -e NCCL_SOCKET_IFNAME=eth0 \
+  -e GLOO_SOCKET_IFNAME=eth0 \
+  --name glm-head \
+  docker.1ms.run/lmsysorg/sglang:glm5-hopper \
+  /bin/bash /mnt/sglang/start-head-glm-lpm-88.sh
+
+# worker (10.0.0.42):
+docker run -d --restart unless-stopped --network host --ipc host --privileged \
+  --shm-size 100g --security-opt seccomp=unconfined --cap-add ALL \
+  --ulimit memlock=-1 --ulimit stack=67108864 --gpus all \
+  -v /mnt:/mnt \
+  -e CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+  -e NCCL_SOCKET_IFNAME=eth0 \
+  -e GLOO_SOCKET_IFNAME=eth0 \
+  --name glm-worker \
+  docker.1ms.run/lmsysorg/sglang:glm5-hopper \
+  /bin/bash /mnt/sglang/start-worker-glm-lpm-88.sh
+```
+
+部署后实机生效（`10.0.0.43`）：
+- `model_id=/mnt/GLM-5-FP8`
+- `max_running_requests=8`
+- `max_queued_requests=8`
+- `schedule_policy=lpm`
+- `mem_fraction_static=0.9`
+
+### 当前 public/internal/model_id 映射
+
+- `14.103.197.243` -> `10.0.0.39` -> `glm-5-fp8-128k`
+- `14.103.250.191` -> `10.0.0.41` -> `glm-5-fp8-128k` (worker)
+- `118.196.12.86` -> `10.0.0.141` -> `glm-5-fp8-64k`
+- `118.196.64.223` -> `10.0.0.140` -> `glm-5-fp8-64k` (worker)
+- `118.196.13.9` -> `10.0.0.145` -> `glm-5-fp8-64k`
+- `118.196.12.139` -> `10.0.0.144` -> `glm-5-fp8-64k` (worker)
+- `14.103.249.99` -> `10.0.0.43` -> `/mnt/GLM-5-FP8` (200k unchanged)
+- `14.103.252.188` -> `10.0.0.42` -> `/mnt/GLM-5-FP8` (worker, 200k unchanged)
 
 ### Other Services on These Nodes
 
@@ -187,8 +377,7 @@ Both h20-05 and h20-04 also have:
 - **glm47** (vLLM, GLM-4.7-FP8, TP=8, single-node) — container `glm47`
 - **glm5-head/glm5-worker** (vLLM, GLM-5 via Ray, 2-node) — containers `glm5-head`/`glm5-worker`
 
-The ex-PD nodes (h20-13/12/10/09) only have dcgm-exporter monitoring containers.
-h20-11 is completely empty.
+h20-11 is currently empty.
 
 ---
 

@@ -8,6 +8,8 @@ x-sglang-env: &sglang-env
   CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
   NCCL_SOCKET_IFNAME: eth0
   GLOO_SOCKET_IFNAME: eth0
+  NCCL_IB_HCA: mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4
+  SGLANG_ENABLE_SPEC_V2: "true"
   # DeepGEMM JIT — persist compiled kernels across container recreate
   SGLANG_ENABLE_JIT_DEEPGEMM: "true"
   SGLANG_JIT_DEEPGEMM_PRECOMPILE: "false"
