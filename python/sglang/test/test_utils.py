@@ -37,12 +37,13 @@ from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_bool_env_var,
     get_device,
+    is_blackwell,
     is_cuda,
-    is_port_available,
     is_xpu,
     kill_process_tree,
     retry,
 )
+from sglang.srt.utils.network import is_port_available
 from sglang.test.run_eval import run_eval
 from sglang.utils import get_exception_traceback, normalize_base_url
 
@@ -167,6 +168,25 @@ def download_image_with_retry(image_url: str, max_retries: int = 3) -> Image.Ima
             time.sleep(2**i)
 
 
+def flush_cache_with_retry(
+    base_url: str, retries: int = 5, interval: float = 2.0
+) -> bool:
+    """Flush device cache with retry.
+
+    The scheduler may still have in-flight HiCache async ops (GPU↔Host↔L3)
+    that prevent is_fully_idle() from returning True, so we retry.
+    """
+    for _ in range(retries):
+        try:
+            response = requests.post(f"{base_url}/flush_cache", timeout=10)
+            if response.status_code == 200:
+                return True
+        except requests.RequestException:
+            pass
+        time.sleep(interval)
+    return False
+
+
 def is_in_ci():
     """Return whether it is in CI runner."""
     return get_bool_env_var("SGLANG_IS_IN_CI")
@@ -178,8 +198,8 @@ def is_in_amd_ci():
 
 
 def is_blackwell_system():
-    """Return whether it is running on a Blackwell (B200) system."""
-    return envs.IS_BLACKWELL.get()
+    """Same CUDA capability + toolkit semantics as ``sglang.srt.utils.is_blackwell``."""
+    return is_blackwell()
 
 
 def is_h200_system():
@@ -879,18 +899,22 @@ def popen_launch_server(
 
     use_mixed_pd_engine = not pd_separated and num_replicas is not None
     if pd_separated or use_mixed_pd_engine:
-        command = "sglang.launch_pd_server"
+        command = [
+            "python3",
+            "-m",
+            "sglang.launch_pd_server",
+            "--model-path",
+            model,
+            *[str(x) for x in other_args],
+        ]
     else:
-        command = "sglang.launch_server"
-
-    command = [
-        "python3",
-        "-m",
-        command,
-        "--model-path",
-        model,
-        *[str(x) for x in other_args],
-    ]
+        command = [
+            "sglang",
+            "serve",
+            "--model-path",
+            model,
+            *[str(x) for x in other_args],
+        ]
 
     if pd_separated or use_mixed_pd_engine:
         command.extend(["--lb-host", host, "--lb-port", port])
@@ -1086,6 +1110,7 @@ def get_benchmark_args(
         gsp_num_turns=gsp_num_turns,
         header=header,
         max_concurrency=max_concurrency,
+        ready_check_timeout_sec=0,
     )
 
 
@@ -1308,7 +1333,7 @@ def run_score_benchmark(
                         json=warmup_data,
                         timeout=aiohttp.ClientTimeout(total=30),
                     )
-                except:
+                except Exception:
                     pass  # Ignore warmup errors
 
         test_requests = []
@@ -1376,17 +1401,9 @@ def run_embeddings_benchmark(
 
     async def _run_benchmark():
 
-        # Load tokenizer for generating test data
-        from sglang.srt.utils.hf_transformers_utils import get_tokenizer
-
-        tokenizer = get_tokenizer(model)
-
         def generate_text_with_token_count(num_tokens):
             """Generate text with precise token count using special tokens."""
-            # Use a token that reliably produces 1 token
             special_token = "<|im_start|>"
-            # Verify it's a single token
-            test_tokens = tokenizer.encode(special_token, add_special_tokens=False)
             text = special_token * num_tokens
             return text
 
@@ -1406,7 +1423,7 @@ def run_embeddings_benchmark(
                         json=warmup_data,
                         timeout=aiohttp.ClientTimeout(total=30),
                     )
-                except:
+                except Exception:
                     pass  # Ignore warmup errors
 
         test_requests = []
@@ -1822,7 +1839,7 @@ def run_mulit_request_test(
                     },
                 },
             )
-            ret = response.json()
+            response.json()
 
         with ThreadPoolExecutor(2) as executor:
             list(executor.map(run_one, list(range(4))))
@@ -2059,6 +2076,7 @@ def _distributed_worker(rank, world_size, backend, port, func, result_queue, kwa
 
 
 class CustomTestCase(unittest.TestCase):
+
     def _callTestMethod(self, method):
         max_retry = envs.SGLANG_TEST_MAX_RETRY.get()
         if max_retry is None:
