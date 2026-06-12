@@ -19,106 +19,52 @@ from pathlib import Path
 
 import tabulate
 
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.test.partitioning import (
+    PartitionItem,
+    partition_items_by_lpt,
+)
 from sglang.multimodal_gen.test.server.testcase_configs import (
     BASELINE_CONFIG,
-    ONE_GPU_CASES_A,
-    ONE_GPU_CASES_B,
-    TWO_GPU_CASES_A,
-    TWO_GPU_CASES_B,
     DiffusionTestCase,
 )
 
-logger = init_logger(__name__)
-
-DEFAULT_EST_TIME_SECONDS = 300.0
-STARTUP_OVERHEAD_SECONDS = 120.0
-DEFAULT_STANDALONE_EST_TIME_SECONDS = 300.0
-
-_UPDATE_WEIGHTS_FROM_DISK_TEST_FILE = "test_update_weights_from_disk.py"
-_UPDATE_WEIGHTS_MODEL_PAIR_ENV = "SGLANG_MMGEN_UPDATE_WEIGHTS_PAIR"
-_UPDATE_WEIGHTS_MODEL_PAIR_IDS = (
-    "FLUX.2-klein-base-4B",
-    "Qwen-Image",
-)
-
-
-def _discover_unit_tests() -> list[str]:
-    unit_dir = Path(__file__).resolve().parent / "unit"
-    if not unit_dir.is_dir():
-        return []
-    return sorted(
-        f"../unit/{f.name}" for f in unit_dir.glob("test_*.py") if f.is_file()
+# TODO: remove duplicated code
+if current_platform.is_npu():
+    from sglang.multimodal_gen.test.server.ascend.testcase_configs_npu import (
+        _UPDATE_WEIGHTS_FROM_DISK_TEST_FILE,
+        COMPONENT_ACCURACY_SUITES,
+        DEFAULT_EST_TIME_SECONDS,
+        DEFAULT_STANDALONE_EST_TIME_SECONDS,
+        FILE_SUITES,
+        PARAMETRIZED_CASE_GROUPS,
+        STANDALONE_FILES,
+        STARTUP_OVERHEAD_SECONDS,
+        SUITES,
+    )
+else:
+    from sglang.multimodal_gen.test.server.gpu_cases import (  # noqa: F401 It is used by ci scripts
+        _UPDATE_WEIGHTS_FROM_DISK_TEST_FILE,
+        _UPDATE_WEIGHTS_MODEL_PAIR_ENV,
+        _UPDATE_WEIGHTS_MODEL_PAIR_IDS,
+        COMPONENT_ACCURACY_FILE_NUM_GPUS,
+        COMPONENT_ACCURACY_SUITES,
+        DEFAULT_EST_TIME_SECONDS,
+        DEFAULT_STANDALONE_EST_TIME_SECONDS,
+        FILE_SUITES,
+        ONE_GPU_CASES,
+        PARAMETRIZED_CASE_GROUPS,
+        STANDALONE_FILE_EST_TIMES,
+        STANDALONE_FILES,
+        STARTUP_OVERHEAD_SECONDS,
+        STRICT_SUITES,
+        SUITES,
+        TWO_GPU_CASES,
     )
 
 
-FILE_SUITES = {
-    "unit": _discover_unit_tests(),
-    "component-accuracy-1-gpu": [
-        "test_accuracy_1_gpu_a.py",
-        "test_accuracy_1_gpu_b.py",
-    ],
-    "component-accuracy-2-gpu": [
-        "test_accuracy_2_gpu_a.py",
-        "test_accuracy_2_gpu_b.py",
-    ],
-    "1-gpu-b200": [
-        "test_server_c.py",
-    ],
-}
-
-suites_ascend = {
-    "1-npu": ["ascend/test_server_1_npu.py"],
-    "2-npu": ["ascend/test_server_2_npu.py"],
-    "8-npu": ["ascend/test_server_8_npu.py"],
-}
-FILE_SUITES.update(suites_ascend)
-
-PARAMETRIZED_CASE_GROUPS = {
-    "1-gpu": [
-        ("test_server_a.py", ONE_GPU_CASES_A),
-        ("test_server_b.py", ONE_GPU_CASES_B),
-    ],
-    "2-gpu": [
-        ("test_server_2_gpu_a.py", TWO_GPU_CASES_A),
-        ("test_server_2_gpu_b.py", TWO_GPU_CASES_B),
-    ],
-}
-
-STANDALONE_FILES = {
-    "1-gpu": [
-        "../cli/test_generate_t2i_perf.py",
-        "test_update_weights_from_disk.py",
-    ],
-    "2-gpu": [],
-}
-
-# New standalone files may omit an estimate once to learn the real CI runtime.
-# CI will use a fallback estimate for sharding, run the test, then print a
-# measured value that must be copied into STANDALONE_FILE_EST_TIMES.
-STANDALONE_FILE_EST_TIMES = {
-    "1-gpu": {
-        "../cli/test_generate_t2i_perf.py": 240.0,
-        "test_update_weights_from_disk.py": 480.0,
-    },
-    "2-gpu": {},
-}
-
-# Backward-compatible suite view for scripts that still operate on file lists.
-SUITES = {
-    **FILE_SUITES,
-    **{
-        suite: [filename for filename, _ in case_groups]
-        + STANDALONE_FILES.get(suite, [])
-        for suite, case_groups in PARAMETRIZED_CASE_GROUPS.items()
-    },
-}
-
-STRICT_SUITES = {"unit"}
-COMPONENT_ACCURACY_SUITES = {
-    "component-accuracy-1-gpu",
-    "component-accuracy-2-gpu",
-}
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -171,16 +117,21 @@ def auto_partition(
     if not cases or size <= 0:
         return []
 
-    sorted_cases = sorted(cases, key=lambda c: get_case_est_time(c.id), reverse=True)
-    partitions: list[list[DiffusionTestCase]] = [[] for _ in range(size)]
-    partition_sums = [0.0] * size
+    case_by_id = {case.id: case for case in cases}
+    items = [
+        PartitionItem(kind="case", item_id=case.id, est_time=get_case_est_time(case.id))
+        for case in cases
+    ]
+    partitions = partition_items_by_lpt(items, size)
+    if rank >= len(partitions):
+        return []
+    return [case_by_id[item.item_id] for item in partitions[rank]]
 
-    for case in sorted_cases:
-        min_idx = partition_sums.index(min(partition_sums))
-        partitions[min_idx].append(case)
-        partition_sums[min_idx] += get_case_est_time(case.id)
 
-    return partitions[rank] if rank < size else []
+def get_suite_files_rel(suite: str, parametrized_only: bool = False) -> list[str]:
+    if parametrized_only and suite in PARAMETRIZED_CASE_GROUPS:
+        return [filename for filename, _ in PARAMETRIZED_CASE_GROUPS[suite]]
+    return SUITES[suite]
 
 
 def _normalize_standalone_key(standalone_file: str) -> str:
@@ -540,11 +491,44 @@ def _extract_failure_tail(full_output: str, max_lines: int = 20) -> list[str]:
     return lines[-max_lines:]
 
 
+def _summary_has_retryable_failure(summary_lines: list[str]) -> bool:
+    for line in summary_lines:
+        lowered = line.lower()
+        if (
+            "[performance]" in line
+            or "SafetensorError" in line
+            or "FileNotFoundError" in line
+            or "TimeoutError" in line
+            or "out of memory" in lowered
+            or "oom killer" in lowered
+        ):
+            return True
+    return False
+
+
+def _is_consistency_failure(full_output: str) -> bool:
+    summary_lines = _extract_short_test_summary(full_output)
+    for line in summary_lines:
+        if "Consistency check failed for" in line or "GT not found for" in line:
+            return True
+
+    return (
+        "Consistency check failed for " in full_output
+        or "GT not found for " in full_output
+        or "--- MISSING GROUND TRUTH DETECTED ---" in full_output
+    )
+
+
 def _is_retryable_failure(full_output: str) -> bool:
+    if _is_consistency_failure(full_output):
+        return False
+
+    summary_lines = _extract_short_test_summary(full_output)
     is_perf_assertion = (
         "multimodal_gen/test/server/test_server_utils.py" in full_output
         and "AssertionError" in full_output
     )
+    is_aggregated_retryable_failure = _summary_has_retryable_failure(summary_lines)
 
     is_flaky_ci_assertion = (
         "SafetensorError" in full_output
@@ -556,7 +540,12 @@ def _is_retryable_failure(full_output: str) -> bool:
         "out of memory" in full_output.lower() or "oom killer" in full_output.lower()
     )
 
-    return is_perf_assertion or is_flaky_ci_assertion or is_oom_error
+    return (
+        is_perf_assertion
+        or is_aggregated_retryable_failure
+        or is_flaky_ci_assertion
+        or is_oom_error
+    )
 
 
 def _print_attempt_tail_summary(
@@ -702,25 +691,29 @@ def run_pytest(
     )
 
 
-def partition_test_files(files, partition_id, total_partitions):
+def partition_items_by_index(
+    items: list[str], partition_id: int, total_partitions: int
+) -> list[str]:
     return [
-        file_path
-        for i, file_path in enumerate(files)
-        if i % total_partitions == partition_id
+        item for i, item in enumerate(items) if i % total_partitions == partition_id
     ]
 
 
-def run_component_accuracy_files(
-    files, suite: str, filter_expr=None, continue_on_error=False
-):
+def partition_test_files(files, partition_id, total_partitions):
+    return partition_items_by_index(files, partition_id, total_partitions)
+
+
+def run_component_accuracy_files(files, filter_expr=None, continue_on_error=False):
     exit_code = 0
     for file_path in files:
-        if suite == "component-accuracy-2-gpu":
+        file_name = Path(file_path).name
+        num_gpus = COMPONENT_ACCURACY_FILE_NUM_GPUS.get(file_name, 1)
+        if num_gpus > 1:
             cmd = [
                 sys.executable,
                 "-m",
                 "torch.distributed.run",
-                "--nproc_per_node=2",
+                f"--nproc_per_node={num_gpus}",
                 "-m",
                 "pytest",
                 "-s",
@@ -1143,7 +1136,6 @@ def main():
 
         exit_code = run_component_accuracy_files(
             my_files,
-            suite=args.suite,
             filter_expr=args.filter,
             continue_on_error=args.continue_on_error,
         )
