@@ -287,6 +287,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Init LoRA status
         self.init_lora()
 
+        # Init skill tag expansion
+        self.init_skill_tag_expander()
+
         # Init PD disaggregation and encoder disaggregation
         self.init_disaggregation()
 
@@ -489,6 +492,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if self.server_args.lora_paths is not None:
             for lora_ref in self.server_args.lora_paths:
                 self.lora_ref_cache[lora_ref.lora_name] = lora_ref
+
+    def init_skill_tag_expander(self):
+        from sglang.srt.managers.skill_tag_expander import SkillTagExpander
+
+        if self.server_args.skill_tag_file:
+            self.skill_tag_expander = SkillTagExpander(
+                lookup_file=self.server_args.skill_tag_file
+            )
+            logger.info(
+                "Skill tag expansion enabled (lookup: %s)",
+                self.server_args.skill_tag_file,
+            )
+        else:
+            self.skill_tag_expander = None
 
     def init_disaggregation(self):
         # PD Disaggregation
@@ -798,6 +815,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Tokenize
         input_embeds = None
         input_text = obj.text
+
+        # Expand [CODELY-SKILL-<id>] tags before tokenization (CPU-side).
+        if self.skill_tag_expander and input_text:
+            self.skill_tag_expander.maybe_reload()
+            input_text = self.skill_tag_expander.expand(input_text)
+            obj.text = input_text
+
         token_type_ids = None
         is_cross_encoder_request = (
             isinstance(obj, EmbeddingReqInput) and obj.is_cross_encoder_request

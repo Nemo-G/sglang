@@ -2680,6 +2680,18 @@ class ServerArgs:
     ] = False
 
     # -------------------------------------------------------------------------
+    # Skill tag expansion
+    # -------------------------------------------------------------------------
+    skill_tag_file: A[
+        Optional[str],
+        Arg(
+            help="Path to a JSON file mapping skill IDs to replacement text. "
+            "When set, [CODELY-SKILL-<id>] tags in prompts are expanded "
+            "on the CPU side before tokenization. Supports hot-reload.",
+        ),
+    ] = None
+
+    # -------------------------------------------------------------------------
     # Custom hooks, probe, and plugins
     # -------------------------------------------------------------------------
     forward_hooks: A[
